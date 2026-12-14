@@ -1,0 +1,65 @@
+From cfe6a5788a69e06eb84257a6676600e0617d599a Mon Sep 17 00:00:00 2001
+From: PANDn <367505978+juniorllontopdiaz11-dotcom@users.noreply.github.com>
+Date: Fri, 6 Nov 2026 03:46:32 +0800
+Subject: [PATCH 2/2] gundam: optional 60 fps screen percentage lock
+ (DM_UE_SCREEN_PCT)
+
+Off by default. When set above 0 at a 60 fps target, pins
+r.ScreenPercentage to the value and r.DynamicRes.OperationMode to 0.
+Built but not yet run on a device.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ nxnative/dm/host/hle_fpslock.c | 15 +++++++++++++--
+ 1 file changed, 13 insertions(+), 2 deletions(-)
+
+diff --git a/nxnative/dm/host/hle_fpslock.c b/nxnative/dm/host/hle_fpslock.c
+index 25888a4..73f2c7c 100644
+--- a/nxnative/dm/host/hle_fpslock.c
++++ b/nxnative/dm/host/hle_fpslock.c
+@@ -13,7 +13,7 @@
+ // period, so frames at exactly 16.667 ms came 0.11 ms late each on the Mac (59.6 fps, every 150th frame shown two vsyncs). Slightly shorter, the host's present pacing sets the pace
+ // (the acquire waits): Luigi's Mansion 3's display interval p99 18.69 → 16.67 ms, 60.0 fps. Not at 30: with present_interval display the presents follow every vsync and hold no
+ // frame for two, so a shorter time showed some frames for one (30.4 fps); 30 writes the game's own 33.333 ms
+-enum { FPS_F32, VSYNCS_I32, MS_F32, SEC_F32, PCT60_F32 };
++enum { FPS_F32, VSYNCS_I32, MS_F32, SEC_F32, PCT60_F32, SCREENPCT60_F32, ZERO60_I32 };
+ #define MS_MARGIN 0.5f
+ static float ms_want(int fps) { return 1000.0f / (float)fps - (fps == 60 ? MS_MARGIN : 0); }
+ static const struct { const char *build, *what; uint64_t ptr_off; uint32_t field; uint8_t kind, copies; uint32_t ptr2; } k_locks[] = {   // ptr2: a second pointer at that object + ptr2 (an IL2CPP class's static fields), 0 = none
+@@ -45,6 +45,10 @@ static const struct { const char *build, *what; uint64_t ptr_off; uint32_t field
+     { "fa6d257d308cd9771ed23714a863eee5", "Unreal rhi.SyncInterval", 0x6b86088 + 0x10, 0, VSYNCS_I32, 2 },
+     // r.SecondaryScreenPercentage.GameViewport, only at 60: 100 is 1068x600 (GPU past the period, 20 ms frames in battle on a Snapdragon 865), 80 is 854x480 (16.9 / p95 18.8 ms). DM_UE_SECONDARY_PCT overrides
+     { "fa6d257d308cd9771ed23714a863eee5", "Unreal r.SecondaryScreenPercentage.GameViewport", 0x6caac00 + 0x10, 0, PCT60_F32, 2 },
++    // Off by default, only at 60: DM_UE_SCREEN_PCT=60 in env.txt fixes the internal resolution, r.ScreenPercentage 60 (about 3 ms less GPU in heavy fights on a Snapdragon 865, visibly jagged edges) with
++    // r.DynamicRes.OperationMode at 0, the pair measured live on 2026-11-06. Heavy fights (~1700 draws) stay near 40 fps either way: there the GPU is not the limit.
++    { "fa6d257d308cd9771ed23714a863eee5", "Unreal r.ScreenPercentage", 0x64d9640 + 0x10, 0, SCREENPCT60_F32, 2 },
++    { "fa6d257d308cd9771ed23714a863eee5", "Unreal r.DynamicRes.OperationMode", 0x6cd6280 + 0x10, 0, ZERO60_I32, 2 },
+     // FINAL FANTASY RESONANCE 1.0.1: Unreal Engine 5.6.1's t.MaxFPS and rhi.SyncInterval, the same layout (names in UTF-16). The engine's Switch device profile sets rhi.syncinterval=2
+     // (BaseSwitchDeviceProfiles.ini). Registered at main+0x33a4dec (float, IConsoleManager slot 2; AsVariableFloat stored at +0x10) and main+0x149e0bc (int, slot 1; AsVariableInt at +0x10)
+     { "84e182f72ee1da4f477804bd05b54c15", "Unreal t.MaxFPS", 0x8c29af0 + 0x10, 0, FPS_F32, 2 },
+@@ -194,6 +198,12 @@ void dm_fps_lock_tick(void) {
+                 float f, w = pct; memcpy(&f, &cur, sizeof f); memcpy(&want, &w, sizeof want);
+                 if (target != 60 || cur == want || !(f >= 10 && f <= 200)) continue;
+                 snprintf(was, sizeof was, "%g", f);
++            } else if (k_locks[k].kind == SCREENPCT60_F32 || k_locks[k].kind == ZERO60_I32) {
++                const char *e = getenv("DM_UE_SCREEN_PCT"); float w = e ? (float)atof(e) : 0;
++                if (target != 60 || w <= 0) continue;   // unset or 0: both left as the game sets them
++                if (k_locks[k].kind == ZERO60_I32) want = 0; else memcpy(&want, &w, sizeof want);
++                if (cur == want) continue;
++                snprintf(was, sizeof was, "%#x", cur);
+             } else if (k_locks[k].kind != VSYNCS_I32) {
+                 int ms = k_locks[k].kind == MS_F32 ? 1 : k_locks[k].kind == SEC_F32 ? 1000 : 0; float f, w = ms ? ms_want(target) / (float)ms : (float)target; memcpy(&f, &cur, sizeof f); memcpy(&want, &w, sizeof want);
+                 if (cur == want || !(ms ? f * (float)ms >= 8 && f * (float)ms <= 100 : f >= 10 && f <= 120)) continue;   // already set, or not set yet (RE Engine: 6000 at boot; Unreal: 0 = no limit until the config sets it)
+@@ -207,7 +217,8 @@ void dm_fps_lock_tick(void) {
+             dm_guest_write_prepare(p, sizeof *p); __atomic_store_n(p, want, __ATOMIC_RELAXED);
+             if (nlog[k] < 8) { nlog[k]++; char now[24];
+                 if (k_locks[k].kind == MS_F32 || k_locks[k].kind == SEC_F32) snprintf(now, sizeof now, "%.3f ms (%d fps)", ms_want(target), target);
+-                else if (k_locks[k].kind == PCT60_F32) { float w; memcpy(&w, &want, sizeof w); snprintf(now, sizeof now, "%g%%", w); }
++                else if (k_locks[k].kind == PCT60_F32 || k_locks[k].kind == SCREENPCT60_F32) { float w; memcpy(&w, &want, sizeof w); snprintf(now, sizeof now, "%g%%", w); }
++                else if (k_locks[k].kind == ZERO60_I32) snprintf(now, sizeof now, "0");
+                 else snprintf(now, sizeof now, "%u%s", k_locks[k].kind == FPS_F32 ? (unsigned)target : want, k_locks[k].kind == FPS_F32 ? " fps" : " vsyncs");
+                 LOG("main: %s%s %s → %s (%s)", k_locks[k].what, k_locks[k].copies > 1 ? (c ? " (render thread)" : " (game thread)") : "", was, now, src); }
+         }
+-- 
+2.54.0.windows.1
+

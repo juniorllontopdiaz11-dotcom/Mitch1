@@ -1,0 +1,263 @@
+From 695307ce5071ceb66d85cc7a34b8b4e2622bc2a5 Mon Sep 17 00:00:00 2001
+From: PANDn <367505978+juniorllontopdiaz11-dotcom@users.noreply.github.com>
+Date: Fri, 6 Nov 2026 00:44:28 +0800
+Subject: [PATCH 1/2] feat: run Gundam SEED Battle Destiny Remastered on Adreno
+ 650
+
+- pad framebuffers to 4 color attachments when layers > 28; the Adreno 650
+  driver smashes its stack otherwise
+- inline group shuffle helpers; they crash libllvm-qgl.so
+- patch t.MaxFPS, rhi.SyncInterval and the secondary screen percentage for
+  build fa6d257d
+- decode LZ4 shader archives in Python and pass --spirv-opt from the NDK
+- AES via pycryptodome outside macOS
+- skip the update ticket when finding the title on base+update cards
+- hide Android system bars
+- richer buffer texture warning
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ nxnative/dm/android/front_android.c    | 12 ++++++++++--
+ nxnative/dm/android/gfx_vk_exec.c      | 12 ++++++++++++
+ nxnative/dm/android/gfx_vk_tex.c       |  9 ++++-----
+ nxnative/dm/android/tools/shader_vk.py | 14 +++++++++++++-
+ nxnative/dm/gfx/tools/uepak.py         |  5 ++++-
+ nxnative/dm/host/hle_fpslock.c         | 16 ++++++++++++++--
+ nxnative/scripts/build_ipa_from_nsp.py |  3 ++-
+ porter/pipeline.py                     |  7 +++++--
+ 8 files changed, 64 insertions(+), 14 deletions(-)
+
+diff --git a/nxnative/dm/android/front_android.c b/nxnative/dm/android/front_android.c
+index 3a9b31c..5f063e6 100644
+--- a/nxnative/dm/android/front_android.c
++++ b/nxnative/dm/android/front_android.c
+@@ -112,7 +112,15 @@ static void on_pause(ANativeActivity *a) { (void)a; go_background(); }
+ // Back in front, the game is out of focus until the window has the input focus again (Android sends it after onResume): without this it stayed OutOfFocus for good,
+ // and Blasphemous 2's Unity, which asks for focus notifications, kept its title paused and ignored every press after a trip to another app. A window losing focus while in
+ // front (a system dialog, the notification shade) is OutOfFocus as on the Switch's HOME overlay
+-static void on_window_focus(ANativeActivity *a, int focused) { (void)a; if (atomic_load(&g_running) && !atomic_load(&g_bg)) dm_focus_set(focused ? 1 : 2); }
++// Hide the gesture pill too: AWINDOW_FLAG_FULLSCREEN covers only the status bar. Main thread only (onCreate, focus callback).
++static void hide_system_bars(ANativeActivity *a) {
++    JNIEnv *E = a->env; jclass ac = (*E)->GetObjectClass(E, a->clazz);
++    jobject win = (*E)->CallObjectMethod(E, a->clazz, (*E)->GetMethodID(E, ac, "getWindow", "()Landroid/view/Window;"));
++    jobject dec = (*E)->CallObjectMethod(E, win, (*E)->GetMethodID(E, (*E)->GetObjectClass(E, win), "getDecorView", "()Landroid/view/View;"));
++    // IMMERSIVE_STICKY | FULLSCREEN | HIDE_NAVIGATION | LAYOUT_STABLE | LAYOUT_HIDE_NAVIGATION | LAYOUT_FULLSCREEN
++    (*E)->CallVoidMethod(E, dec, (*E)->GetMethodID(E, (*E)->GetObjectClass(E, dec), "setSystemUiVisibility", "(I)V"), 0x1706);
++}
++static void on_window_focus(ANativeActivity *a, int focused) { if (focused) hide_system_bars(a); if (atomic_load(&g_running) && !atomic_load(&g_bg)) dm_focus_set(focused ? 1 : 2); }
+ // A save manager's request asked the app to end (ANativeActivity_onCreate): Activity.finish() when it is resumed, through JNI on the main thread.
+ // ANativeActivity_finish, from onCreate or from here, left the activity on the screen (Y700, Android 16), and porter's am start -W waited out its timeout
+ static int g_quit;
+@@ -863,7 +871,7 @@ __attribute__((visibility("default"))) void ANativeActivity_onCreate(ANativeActi
+     act->callbacks->onNativeWindowCreated = on_window_created; act->callbacks->onNativeWindowDestroyed = on_window_destroyed;
+     act->callbacks->onInputQueueCreated = on_queue_created; act->callbacks->onInputQueueDestroyed = on_queue_destroyed;
+     act->callbacks->onPause = on_pause; act->callbacks->onResume = on_resume; act->callbacks->onWindowFocusChanged = on_window_focus; act->callbacks->onDestroy = on_destroy;
+-    ANativeActivity_setWindowFlags(act, AWINDOW_FLAG_KEEP_SCREEN_ON | AWINDOW_FLAG_FULLSCREEN, 0);
++    ANativeActivity_setWindowFlags(act, AWINDOW_FLAG_KEEP_SCREEN_ON | AWINDOW_FLAG_FULLSCREEN, 0); hide_system_bars(act);
+     static int started; if (started++) return;   // a second onCreate (configuration change) keeps the running game
+     snprintf(g_root, sizeof g_root, "%s", act->externalDataPath ? act->externalDataPath : act->internalDataPath);
+     char p[700];
+diff --git a/nxnative/dm/android/gfx_vk_exec.c b/nxnative/dm/android/gfx_vk_exec.c
+index 30be06c..b11536c 100644
+--- a/nxnative/dm/android/gfx_vk_exec.c
++++ b/nxnative/dm/android/gfx_vk_exec.c
+@@ -587,6 +587,18 @@ static int begin_pass(void) {
+       for (int i = 0; i < ncol; i++) if (ca[i].imageView) { vkimg_t *im2; vk_tex_view(&S.rt_col[i], S.rt_has_cview[i] ? &S.rt_cview[i] : NULL, 0xff, 0, 1, &im2); cs[i] = im2 ? im2->samples : 0; if (cs[i] > 1) any = 1; if (!s0) s0 = cs[i]; else if (cs[i] != s0) mis = 1; }
+       if (da.imageView) { vkimg_t *im2; vk_tex_view(&S.rt_dep, S.rt_has_dview ? &S.rt_dview : NULL, 0xff, 0, 1, &im2); cs[8] = im2 ? im2->samples : 0; if (cs[8] > 1) any = 1; if (s0 && cs[8] != s0) mis = 1; }
+       if ((any || mis) && n < 10) { n++; VKLOG("pass %ux%u samples: colour %u %u %u %u, depth %u%s", w, h, cs[0], cs[1], cs[2], cs[3], cs[8], mis ? " MISMATCH" : ""); } }
++    // Adreno 650's driver (512.746) smashes its own stack setting up a framebuffer of about 30 layers or more with few colour attachments, in vkCreateFramebuffer or an imageless
++    // begin, whatever the size, format or image type (28 layers work; so do 4 attachments at 32 and 64 layers; attachments the subpass does not reference do not help).
++    // Gundam's 32x32x32 colour grading LUT is one attachment and died on its first pass: padded to 4 with images of its format, which the pipelines take as ordinary targets, nothing masked
++    if (ncol && ncol < 4 && layers > 28 && samples == 1) { static tex_t pad[32]; static int npad; const tex_t *rt = &S.rt_col[ncol - 1];
++        for (int i = ncol; i < 4; i++) { tex_t *t = NULL;
++            for (int j = 0; j < npad && !t; j++) if (pad[j].d.width == w && pad[j].d.height == h && pad[j].d.depth == layers && pad[j].d.format == rt->d.format && pad[j].off == i) t = &pad[j];
++            if (!t && npad < 32) { t = &pad[npad++]; t->magic = MAGIC('T', 'E', 'X', 0); t->serial = (1ull << 62) | (uint64_t)npad; t->off = i; t->d.target = 4; t->d.width = w; t->d.height = h; t->d.depth = layers; t->d.levels = 1; t->d.samples = 1; t->d.format = rt->d.format; }   // (target 4: a 2D array)
++            vkimg_t *im; VkImageView v = t ? vk_tex_view(t, NULL, 0xff, 0, 1, &im) : VK_NULL_HANDLE;
++            if (!v) { VKRED_ONCE(97, "no padding attachment for a %u layer pass", layers); break; }
++            vk_tex_prepare(cb, im); S.rt_has_col[i] = 0;
++            ca[i].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO; ca[i].imageLayout = VK_IMAGE_LAYOUT_GENERAL; ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD; ca[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
++            ca[i].imageView = v; S.cfmt[i] = vk_view_fmt; P_att[i].im = im; P_att[i].fmt = vk_view_fmt; P_att[i].layers = layers; P_att[i].w = w; P_att[i].h = h; ncol = i + 1; } }
+     if (!g_x_nobar) vk_img_barrier_all(cb);
+     if (cut_touch) lrz_touch(dim, 1);   // (after the barrier: the earlier command buffer's depth writes come first)
+     if (g_x_depth) { da.loadOp = sa.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE; da.storeOp = sa.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE; }
+diff --git a/nxnative/dm/android/gfx_vk_tex.c b/nxnative/dm/android/gfx_vk_tex.c
+index bb7d541..0142c79 100644
+--- a/nxnative/dm/android/gfx_vk_tex.c
++++ b/nxnative/dm/android/gfx_vk_tex.c
+@@ -189,8 +189,7 @@ static vkimg_t *img_new(const tex_t *t, const vkfmt_t *f) {
+     VkImageUsageFlags u = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+     if (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) u |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+     if (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) u |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+-    if ((d->flags & NVN_TEXTURE_FLAGS_IMAGE) && (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) u |= VK_IMAGE_USAGE_STORAGE_BIT;
+-    // a block-compressed texture can be drawn into through a view in the uncompressed format of its block size (Mario Kart 8 Deluxe writes BC3 blocks into its
++    if ((d->flags & NVN_TEXTURE_FLAGS_IMAGE) && (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) u |= VK_IMAGE_USAGE_STORAGE_BIT;    // a block-compressed texture can be drawn into through a view in the uncompressed format of its block size (Mario Kart 8 Deluxe writes BC3 blocks into its
+     // reflection cubemaps through RGBA32UI views): with EXTENDED_USAGE the image may carry a usage its own format lacks, and an attachment view needs it on the image
+     if (f->compressed && !f->dec && (f->bpb == 16 || f->bpb == 8)) { VkFormatProperties up; vkGetPhysicalDeviceFormatProperties(V.pd, f->bpb == 16 ? VK_FORMAT_R32G32B32A32_UINT : VK_FORMAT_R32G32_UINT, &up);
+         if (up.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) u |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT; }
+@@ -759,11 +758,11 @@ VkBufferView vk_tbuf_view(const tex_t *t) {
+     pthread_mutex_lock(&mu);
+     VkBufferView v = nvn_hm_get(&cache, &k);
+     if (!v) {
+-        const vkfmt_t *f = vk_fmt(t->d.format); VkBuffer b; VkDeviceSize off;
+-        if (f && t->mem && vk_buf_at((uint64_t)(uintptr_t)t->mem, (uint64_t)t->d.width * f->bpb, &b, &off) && off % V.props.limits.minTexelBufferOffsetAlignment == 0) {
++        const vkfmt_t *f = vk_fmt(t->d.format); VkBuffer b; VkDeviceSize off = 0; int in_pool = 0;
++        if (f && t->mem && (in_pool = vk_buf_at((uint64_t)(uintptr_t)t->mem, (uint64_t)t->d.width * f->bpb, &b, &off)) && off % V.props.limits.minTexelBufferOffsetAlignment == 0) {
+             VkBufferViewCreateInfo ci = {VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO, NULL, 0, b, f->vk, off, (VkDeviceSize)t->d.width * f->bpb};
+             if (vkCreateBufferView(V.dev, &ci, NULL, &v)) v = VK_NULL_HANDLE; else nvn_hm_put(&cache, &k, v);
+-        } else VKRED_ONCE(16, "buffer texture not in a pool or misaligned (format %#x, %u elements)", t->d.format, t->d.width);
++        } else VKRED_ONCE(16, "buffer texture not in a pool or misaligned (format %#x, %u elements, mem %p, in pool %d, offset %llu, alignment %llu, first word %#x)", t->d.format, t->d.width, t->mem, in_pool, (unsigned long long)off, (unsigned long long)V.props.limits.minTexelBufferOffsetAlignment, t->mem ? *(const uint32_t *)t->mem : 0);
+     }
+     pthread_mutex_unlock(&mu);
+     return v;
+diff --git a/nxnative/dm/android/tools/shader_vk.py b/nxnative/dm/android/tools/shader_vk.py
+index 63b014f..5e052e7 100644
+--- a/nxnative/dm/android/tools/shader_vk.py
++++ b/nxnative/dm/android/tools/shader_vk.py
+@@ -22,6 +22,7 @@ ap.add_argument('--jobs', type=int, default=os.cpu_count() or 8)
+ ap.add_argument('--keys', default='')
+ ap.add_argument('--dotnet', default=os.environ.get('DOTNET', 'dotnet'))
+ ap.add_argument('--capture', help='a folder of shaders captured at run time on the device (<key>.bin)')
++ap.add_argument('--spirv-opt', help="the NDK's spirv-opt, for inline_shuffle below")
+ ap.add_argument('--xlate', help="the translator (dmsh_xlate.dll) to run (default: the iOS chain's dm/gfx/tools/dmsh_xlate_bin; the porter builds one from the in-repo source)")
+ a = ap.parse_args()
+ 
+@@ -37,6 +38,17 @@ SB_ALIGN = 256
+ # the translator emulates 32-lane warps inside it: lane id & 31, the ballot word of the lane's own 32, shuffles inside its 32, votes by ballot. Its 128 path picks the word by
+ # lane id >> 5, so it holds for 64 too. At 32 the warp code read only the first 32 lanes' ballot (Tears of the Kingdom: 32 shaders vote, ballot or shuffle)
+ SUBGROUP = 128
++# A shuffle reached through a helper function crashes Adreno's shader compiler: Gundam SEED Battle Destiny on an Adreno 650 (libllvm-qgl.so, driver 512.746) died at
++# addr 0x48 building its first UE compute shader (66 of its shaders have the shape). The same module with the helper inlined builds. Shaders of that shape only: the rest keep the translator's code
++def inline_shuffle(spv, path):
++    if not a.spirv_opt: return spv
++    w = struct.unpack(f'<{len(spv) // 4}I', spv); i, ops = 5, collections.Counter()
++    while i < len(w) and w[i] >> 16: ops[w[i] & 0xffff] += 1; i += w[i] >> 16
++    if not ops[345] or ops[54] < 2: return spv   # OpGroupNonUniformShuffle, OpFunction
++    out = path + '.inl'
++    r = subprocess.run([a.spirv_opt, '--target-env=vulkan1.1', '--inline-entry-points-exhaustive', path, '-o', out], capture_output=True, text=True, errors='replace')
++    if r.returncode: print(f'  spirv-opt: {os.path.basename(path)}: {r.stderr.strip()[:200]}'); return spv
++    return open(out, 'rb').read()
+ # Adreno rounds a gather coordinate that sits on a texel edge the other way from Maxwell, so a gather can pick the wrong 2x2 texels. Eden moves gather coordinates
+ # 1/512 texel on Qualcomm and Turnip (#4565, TotK's large dark squares); Ryujinx's TexturePass does the same with 8 bits (Program.cs QueryHostGatherBiasPrecision).
+ # Tears of the Kingdom on the Adreno 830 drew dark boxes of whole 16x16 tiles in its tiled lighting (607 shaders gather, 38 of them compute): in 2 of 12 camera
+@@ -293,7 +305,7 @@ def main():
+     for k in keys:
+         spv_p, res_p = os.path.join(w, k + '.spv'), os.path.join(w, k + '.res.json')
+         if not os.path.exists(spv_p): fails['no output'] += 1; continue
+-        spv = open(spv_p, 'rb').read(); res = json.load(open(res_p)) if os.path.exists(res_p) else {}
++        spv = inline_shuffle(open(spv_p, 'rb').read(), spv_p); res = json.load(open(res_p)) if os.path.exists(res_p) else {}
+         binds, local, io = spirv_bindings(spv)
+         st = stages[k]
+         cl = [classify(st, b, res) for b in binds]
+diff --git a/nxnative/dm/gfx/tools/uepak.py b/nxnative/dm/gfx/tools/uepak.py
+index e908672..1244172 100644
+--- a/nxnative/dm/gfx/tools/uepak.py
++++ b/nxnative/dm/gfx/tools/uepak.py
+@@ -40,7 +40,10 @@ FREQ = {0: 'vs', 1: 'hs', 2: 'ds', 3: 'ps', 4: 'gs', 5: 'cs'}   # EShaderFrequen
+ 
+ _cc = None
+ def aes_decrypt(key, data):
+-    """AES-256 ECB decryption through CommonCrypto (every Mac has it; no Python package needed)"""
++    """AES-256 ECB decryption through CommonCrypto (every Mac has it; no Python package needed); pycryptodome elsewhere"""
++    if sys.platform != 'darwin':
++        from Crypto.Cipher import AES
++        return AES.new(bytes(key), AES.MODE_ECB).decrypt(bytes(data))
+     global _cc
+     if _cc is None:
+         _cc = ctypes.CDLL('/usr/lib/libSystem.B.dylib').CCCrypt
+diff --git a/nxnative/dm/host/hle_fpslock.c b/nxnative/dm/host/hle_fpslock.c
+index e6248c9..25888a4 100644
+--- a/nxnative/dm/host/hle_fpslock.c
++++ b/nxnative/dm/host/hle_fpslock.c
+@@ -13,7 +13,7 @@
+ // period, so frames at exactly 16.667 ms came 0.11 ms late each on the Mac (59.6 fps, every 150th frame shown two vsyncs). Slightly shorter, the host's present pacing sets the pace
+ // (the acquire waits): Luigi's Mansion 3's display interval p99 18.69 → 16.67 ms, 60.0 fps. Not at 30: with present_interval display the presents follow every vsync and hold no
+ // frame for two, so a shorter time showed some frames for one (30.4 fps); 30 writes the game's own 33.333 ms
+-enum { FPS_F32, VSYNCS_I32, MS_F32, SEC_F32 };
++enum { FPS_F32, VSYNCS_I32, MS_F32, SEC_F32, PCT60_F32 };
+ #define MS_MARGIN 0.5f
+ static float ms_want(int fps) { return 1000.0f / (float)fps - (fps == 60 ? MS_MARGIN : 0); }
+ static const struct { const char *build, *what; uint64_t ptr_off; uint32_t field; uint8_t kind, copies; uint32_t ptr2; } k_locks[] = {   // ptr2: a second pointer at that object + ptr2 (an IL2CPP class's static fields), 0 = none
+@@ -39,6 +39,12 @@ static const struct { const char *build, *what; uint64_t ptr_off; uint32_t field
+     // stored at +0x10) and main+0x36164f4 (int, AsVariableInt at +0x10)
+     { "f7ec03e4cb9de3bd8319d4e899d2e9cc", "Unreal t.MaxFPS", 0x7f41908 + 0x10, 0, FPS_F32, 2 },
+     { "f7ec03e4cb9de3bd8319d4e899d2e9cc", "Unreal rhi.SyncInterval", 0x7dedf38 + 0x10, 0, VSYNCS_I32, 2 },
++    // MOBILE SUIT GUNDAM SEED BATTLE DESTINY REMASTERED: Unreal Engine 4.27.2's t.MaxFPS and rhi.SyncInterval, the same layout (names in UTF-16). The game asks for present interval 2 and
++    // caps itself at 30 even with GPU time to spare. Registered at main+0x36c1ec8 (float, stored at main+0x36c1f00) and main+0x1a92104 (int, stored at main+0x1a92138)
++    { "fa6d257d308cd9771ed23714a863eee5", "Unreal t.MaxFPS", 0x6cd62c8 + 0x10, 0, FPS_F32, 2 },
++    { "fa6d257d308cd9771ed23714a863eee5", "Unreal rhi.SyncInterval", 0x6b86088 + 0x10, 0, VSYNCS_I32, 2 },
++    // r.SecondaryScreenPercentage.GameViewport, only at 60: 100 is 1068x600 (GPU past the period, 20 ms frames in battle on a Snapdragon 865), 80 is 854x480 (16.9 / p95 18.8 ms). DM_UE_SECONDARY_PCT overrides
++    { "fa6d257d308cd9771ed23714a863eee5", "Unreal r.SecondaryScreenPercentage.GameViewport", 0x6caac00 + 0x10, 0, PCT60_F32, 2 },
+     // FINAL FANTASY RESONANCE 1.0.1: Unreal Engine 5.6.1's t.MaxFPS and rhi.SyncInterval, the same layout (names in UTF-16). The engine's Switch device profile sets rhi.syncinterval=2
+     // (BaseSwitchDeviceProfiles.ini). Registered at main+0x33a4dec (float, IConsoleManager slot 2; AsVariableFloat stored at +0x10) and main+0x149e0bc (int, slot 1; AsVariableInt at +0x10)
+     { "84e182f72ee1da4f477804bd05b54c15", "Unreal t.MaxFPS", 0x8c29af0 + 0x10, 0, FPS_F32, 2 },
+@@ -183,7 +189,12 @@ void dm_fps_lock_tick(void) {
+         for (int c = 0; c < k_locks[k].copies; c++) {
+             uint64_t a = obj + k_locks[k].field + 4 * (uint64_t)c; uint32_t cur, want; char was[16];
+             if (!rd(a, &cur, sizeof cur)) break;
+-            if (k_locks[k].kind != VSYNCS_I32) {
++            if (k_locks[k].kind == PCT60_F32) {
++                static float pct; if (!pct) { const char *e = getenv("DM_UE_SECONDARY_PCT"); pct = e && atof(e) > 0 ? (float)atof(e) : 80; }
++                float f, w = pct; memcpy(&f, &cur, sizeof f); memcpy(&want, &w, sizeof want);
++                if (target != 60 || cur == want || !(f >= 10 && f <= 200)) continue;
++                snprintf(was, sizeof was, "%g", f);
++            } else if (k_locks[k].kind != VSYNCS_I32) {
+                 int ms = k_locks[k].kind == MS_F32 ? 1 : k_locks[k].kind == SEC_F32 ? 1000 : 0; float f, w = ms ? ms_want(target) / (float)ms : (float)target; memcpy(&f, &cur, sizeof f); memcpy(&want, &w, sizeof want);
+                 if (cur == want || !(ms ? f * (float)ms >= 8 && f * (float)ms <= 100 : f >= 10 && f <= 120)) continue;   // already set, or not set yet (RE Engine: 6000 at boot; Unreal: 0 = no limit until the config sets it)
+                 snprintf(was, sizeof was, ms ? "%.3f ms" : "%g", ms ? f * (float)ms : f);
+@@ -196,6 +207,7 @@ void dm_fps_lock_tick(void) {
+             dm_guest_write_prepare(p, sizeof *p); __atomic_store_n(p, want, __ATOMIC_RELAXED);
+             if (nlog[k] < 8) { nlog[k]++; char now[24];
+                 if (k_locks[k].kind == MS_F32 || k_locks[k].kind == SEC_F32) snprintf(now, sizeof now, "%.3f ms (%d fps)", ms_want(target), target);
++                else if (k_locks[k].kind == PCT60_F32) { float w; memcpy(&w, &want, sizeof w); snprintf(now, sizeof now, "%g%%", w); }
+                 else snprintf(now, sizeof now, "%u%s", k_locks[k].kind == FPS_F32 ? (unsigned)target : want, k_locks[k].kind == FPS_F32 ? " fps" : " vsyncs");
+                 LOG("main: %s%s %s → %s (%s)", k_locks[k].what, k_locks[k].copies > 1 ? (c ? " (render thread)" : " (game thread)") : "", was, now, src); }
+         }
+diff --git a/nxnative/scripts/build_ipa_from_nsp.py b/nxnative/scripts/build_ipa_from_nsp.py
+index b563c1a..d3709d3 100755
+--- a/nxnative/scripts/build_ipa_from_nsp.py
++++ b/nxnative/scripts/build_ipa_from_nsp.py
+@@ -429,7 +429,8 @@ def title_of(path, hk=None):
+     with open(path, 'rb') as f:
+         files = dump_files(f)
+         for n, _ in files:
+-            if re.match(r'[0-9A-Fa-f]{32}\.tik$', n): return int(n[:16], 16)
++            # a card with base + update carries only the update's ticket (…800): its meta NCAs name the base
++            if re.match(r'[0-9A-Fa-f]{32}\.tik$', n) and not (hk and int(n[:16], 16) & 0xFFF == 0x800): return int(n[:16], 16)
+         if hk and aes_ecb(hk[:16]):   # the smallest when a card holds more than one title: the base game …000 before its update …800 and DLC
+             tids = [t for n, o in files if n.endswith(('.nca', '.ncz')) and (t := meta_title(f, o, hk)) is not None]
+             if tids: return min(tids)
+diff --git a/porter/pipeline.py b/porter/pipeline.py
+index ead220f..14fd4b3 100644
+--- a/porter/pipeline.py
++++ b/porter/pipeline.py
+@@ -391,7 +391,9 @@ class Port:
+             try: Adb(self.tools['adb'], self.o.device or self.cfg.get('device'), log=say).pick()
+             except (AdbError, KeyError) as e: raise BuildError(f"{self.app_name}'s shaders are in Oodle-compressed archives ({self.oodle_why}): the port decodes them with the game's own decoder on "
+                                                                f'the Android device, so connect it (adb) and port again ({e})') from e
+-        for k in ('glslc_capture', 'ue_decode', 'ue_legacy') + (() if self.oodle_why else ('oodle_packs',)):
++        # ue_decode is not refused here: LZ4 shader archives (Unreal 4.26+ default) decode in Python, see shaders(). ponytail: Oodle ones fail there, at build_mac_host, add a device job if a game needs it
++        self.ue_decode = src['ue_decode'][0]
++        for k in ('glslc_capture', 'ue_legacy') + (() if self.oodle_why else ('oodle_packs',)):
+             if src[k][0]: raise BuildError(f'{self.app_name} needs a step that boots the game in the Mac host ({src[k][1]}), which the Android port cannot run yet')
+ 
+     # ---- the game's own Oodle decoder on the device, for the shader split (Pokémon Legends: Arceus's GFPAKs, Pokémon Legends: Z-A's Trinity packs) ----
+@@ -510,6 +512,7 @@ class Port:
+     def shaders(self):
+         sv = self.versions
+         pkg = self.work / 'shader' / 'pkg'
++        if self.ue_decode: nsp.decode_ue_shaders(NXNATIVE, {v: self.dirs[v] for v in sv}, self.pkg_ver, None, self.work, self.env, self.logs, self.g)
+         try: nsp.split_shaders(PY, NXNATIVE, [self.dirs[v] / 'RomFS' for v in sv], [self.dirs[v] / 'ExeFS/main' for v in sv], pkg, self.env, self.logs, self.g, bool(self.derived or self.provisional),
+                                oodle=self.device_oodle if self.oodle_why else None,   # Oodle-compressed archives: the game's own decoder on the device
+                                aoc=self.aoc)   # DLC with shaders of its own (Xenoblade Chronicles 3's archives)
+@@ -525,7 +528,7 @@ class Port:
+         tmp = self.dmsv.with_name('shaders.dmsv.partial'); nsp.rmtree(tmp); nsp.rmtree(kf)
+         def line(s):
+             if m := re.match(r'translating (\d+) shaders', s): PROG.set(step=f'translating {int(m.group(1)):,} shaders')
+-        nsp.run([PY, DM / 'android/tools/shader_vk.py', pkg, tmp, '--jobs', str(self.o.jobs), '--dotnet', self.tools['dotnet'], '--xlate', xlate, '--capture', cap],
++        nsp.run([PY, DM / 'android/tools/shader_vk.py', pkg, tmp, '--jobs', str(self.o.jobs), '--dotnet', self.tools['dotnet'], '--xlate', xlate, '--capture', cap, '--spirv-opt', next(self.tools['ndk'].glob('shader-tools/*/spirv-opt*'))],
+                 self.logs / 'android_shaders.log', env=self.env, on_line=line)
+         m = re.search(r'^(\d+) of (\d+) shaders', (self.logs / 'android_shaders.log').read_text(errors='replace'), re.M)
+         if not m or m.group(1) == '0': raise BuildError(f'no shader translated (see {self.logs / "android_shaders.log"})')
+-- 
+2.54.0.windows.1
+
