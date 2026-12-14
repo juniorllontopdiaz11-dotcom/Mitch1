@@ -23,6 +23,8 @@ Star it if it saves you a week of reading. PRs with corrections and new findings
 
 - [LOGICA.md](LOGICA.md): AArch64 static recompilation vs direct NSO execution, NVN/Maxwell to Vulkan, Horizon/nnSdk HLE, RomFS, Android-specific pieces.
 
+Sister repos with open code: [PANDnV](https://github.com/juniorllontopdiaz11-dotcom/PANDnV) (PS Vita, Toukiden 2 at 60 fps), [PANDn3](https://github.com/juniorllontopdiaz11-dotcom/PANDn3) (PS3 port code), [PANDn2](https://github.com/juniorllontopdiaz11-dotcom/PANDn2) (PS2 map). Built by one person leading a crew of cheap/free AI models: [PANDnCrew](https://github.com/juniorllontopdiaz11-dotcom/PANDnCrew).
+
 Paths like `ref/<project>/file:line` point to the upstream repositories listed below (clone them under `ref/` to follow each citation).
 
 ## Sources (credit to their authors)
