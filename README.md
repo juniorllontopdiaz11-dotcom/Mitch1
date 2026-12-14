@@ -1,0 +1,42 @@
+# Mitch1
+
+> **Switch games on Android, natively: recompiled or run straight on ARM64. The map.**
+
+Ever wondered how people get full Nintendo Switch games running **natively** on an Android phone, at 60 fps, with no emulator in sight? This repo is the playbook.
+
+We read the best open-source Nintendo Switch recompilation projects line by line and distilled what actually matters into one map you can follow:
+
+- Static AArch64 recompilation vs running the NSO directly on the phone CPU, with real fps numbers
+- NVN/Maxwell to Vulkan: shaders, disk caches, BC/ASTC, GPU memory
+- Horizon/nnSdk HLE: where to draw the line
+- Which upstream project to start from for a new port, and why
+
+Every claim is cited to `file:line` in the upstream project, so you can check it yourself instead of trusting a blog post.
+
+**Who is this for?** Porters, emulator devs, reverse engineers, handheld/retro fans (Retroid, AYN Odin, Ayaneo...), and anyone curious about how static recompilation really works.
+
+Star it if it saves you a week of reading. PRs with corrections and new findings are welcome.
+
+*ES: El mapa abierto para portar juegos de Nintendo Switch a Android ARM64 de forma nativa, sin emulador. Sin archivos de juegos ni claves: solo la lógica, citada línea por línea.*
+
+## Contents
+
+- [LOGICA.md](LOGICA.md): AArch64 static recompilation vs direct NSO execution, NVN/Maxwell to Vulkan, Horizon/nnSdk HLE, RomFS, Android-specific pieces.
+
+Paths like `ref/<project>/file:line` point to the upstream repositories listed below (clone them under `ref/` to follow each citation).
+
+## Sources (credit to their authors)
+
+- BOTWRecompAndroid: https://github.com/mamcjr/BOTWRecompAndroid
+- LASRecomp: https://github.com/peiikai/LASRecomp
+- dsr-native: https://github.com/kvse/dsr-native
+- bayo3-recomp: https://github.com/aoxzh/bayo3-recomp
+
+## Rules
+
+- This repo contains **no** game binaries, assets, keys, saves or SDK files, and never will. Bring your own legally dumped copy.
+- Each upstream project keeps its own license; this repo only describes and cites them.
+
+## License
+
+MIT (see `LICENSE`). Contributions welcome: corrections, new findings, translations.
